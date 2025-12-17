@@ -1,8 +1,0 @@
-{
-    "seq_len": 132,
-    "channels": 100,
-    "layers": 3,
-    "lr": 0.0044447541666908135,
-    "batch_size": 32,
-    "epochs": 27
-}

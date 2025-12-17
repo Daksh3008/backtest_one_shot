@@ -140,6 +140,9 @@ def build_feature_matrix(raw_path="data"):
     full["close"] = full["brent_Close"]
     full["log_ret"] = np.log(full["close"] / full["close"].shift(1))
 
+    # 20-day rolling volatility of brent log returns
+    full["brent_vol_20"] = full["log_ret"].rolling(20).std()
+
     # --- SPREAD ---
     full["spread_ratio_dxy"] = full["brent_Close"] / full["dxy_Close"]
 

@@ -49,10 +49,17 @@ def train_and_get_model(train_df, params):
 
 
 # ---------------------------------------------------------
-# Predict recursively (using true features, not recursive)
+# STRICTLY CAUSAL RECURSIVE RIDGE
 # ---------------------------------------------------------
 
 def predict_recursive(model_bundle, full_df, start_price, predict_dates):
+    """
+    Strictly causal Ridge recursion.
+
+    - Uses ONLY information available at anchor date
+    - Recursively updates price
+    - Freezes all non-price features
+    """
 
     model = model_bundle["model"]
     scaler = model_bundle["scaler"]
@@ -60,19 +67,36 @@ def predict_recursive(model_bundle, full_df, start_price, predict_dates):
 
     df = full_df.sort_index()
 
+    # -------- anchor state --------
+    first_date = predict_dates[0]
+    anchor_pos = df.index.get_loc(first_date) - 1
+    if anchor_pos < 0:
+        raise ValueError("Not enough history for Ridge prediction")
+
+    # last known feature vector (at anchor date)
+    last_row = df.iloc[anchor_pos][feature_cols].astype(float).copy()
+
+    close_idx = feature_cols.index("brent_Close")
+
+    curr_price = float(start_price)
     logrets = []
 
-    for d in predict_dates:
-        pos = df.index.get_loc(d)
-        if pos == 0:
-            raise ValueError("Cannot infer previous row")
-
-        x = df.iloc[pos - 1][feature_cols].values.reshape(1, -1)
+    for _ in predict_dates:
+        # build model input
+        x = last_row.values.reshape(1, -1)
         xs = scaler.transform(x)
+
+        # predict next log return
         logret = float(model.predict(xs)[0])
         logrets.append(logret)
 
-    logrets = np.array(logrets)
+        # update price
+        curr_price *= np.exp(logret)
+
+        # update ONLY price-derived feature
+        last_row.iloc[close_idx] = curr_price
+        # all other features remain frozen (causal)
+
     prices = start_price * np.exp(np.cumsum(logrets))
 
     return pd.Series(prices, index=predict_dates, name="ridge_pred")

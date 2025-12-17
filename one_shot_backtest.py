@@ -41,14 +41,14 @@ def run_one_shot_backtest():
 
         if retrain or last_models is None:
             lstm = train_lstm(train_df, {
-                "seq_len":14,"layers":2,"hidden_dim":64,
+                "seq_len":5,"layers":3,"hidden_dim":64,
                 "lr":0.0005,"batch_size":32,"epochs":50,"dropout":0.1,"early_stopping":15
             })
             tcn = train_tcn(train_df, {
-                "seq_len":60,"channels":48,"layers":4,
-                "lr":1e-3,"epochs":40,"batch_size":64
+                "seq_len":7,"channels":32,"layers":4,
+                "lr":1e-3,"epochs":40,"batch_size":64,"dropout":0.1
             })
-            ridge = train_ridge(train_df, {"alpha":1.0})
+            ridge = train_ridge(train_df, {"alpha":4.0})
             last_models = (lstm,tcn,ridge)
 
         lstm,tcn,ridge = last_models

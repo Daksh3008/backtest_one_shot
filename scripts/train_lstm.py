@@ -3,7 +3,6 @@
 import os
 import numpy as np
 import pandas as pd
-
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
@@ -14,227 +13,210 @@ from sklearn.preprocessing import StandardScaler
 from scripts.dataset_builder import SeqDataset
 
 CLOSE_COL = "brent_Close"
+VOL_COL = "brent_vol_20"
 
 
-# ---------------------------------------------------------
-# Self-Attention block
-# ---------------------------------------------------------
+# ---------------- Attention ---------------- #
 
 class Attention(nn.Module):
-    def __init__(self, hidden_dim: int):
+    def __init__(self, hidden_dim):
         super().__init__()
         self.W = nn.Linear(hidden_dim, hidden_dim)
         self.v = nn.Linear(hidden_dim, 1)
 
     def forward(self, h):
-        score = self.v(torch.tanh(self.W(h))).squeeze(-1)   # (B, T)
-        weights = torch.softmax(score, dim=1)               # (B, T)
-        ctx = torch.sum(h * weights.unsqueeze(-1), dim=1)   # (B, H)
-        return ctx
+        score = self.v(torch.tanh(self.W(h))).squeeze(-1)
+        w = torch.softmax(score, dim=1)
+        return torch.sum(h * w.unsqueeze(-1), dim=1)
 
 
-# ---------------------------------------------------------
-# LSTM + Attention (predicts next-step log-return)
-# ---------------------------------------------------------
+# ---------------- Model ---------------- #
 
 class LSTMAttentionModel(LightningModule):
-    def __init__(self, input_dim, hidden_dim=64, num_layers=1, dropout=0.2, lr=1e-3):
+    def __init__(self, input_dim, hidden_dim, num_layers, dropout, lr):
         super().__init__()
         self.save_hyperparameters()
 
         self.lstm = nn.LSTM(
-            input_size=input_dim,
-            hidden_size=hidden_dim,
+            input_dim, hidden_dim,
             num_layers=num_layers,
-            dropout=dropout if num_layers > 1 else 0.0,
             batch_first=True,
+            dropout=dropout if num_layers > 1 else 0.0
         )
 
         self.attn = Attention(hidden_dim)
-        self.fc = nn.Linear(hidden_dim, 1)
-
-        self.loss_fn = nn.MSELoss()
+        self.fc = nn.Linear(hidden_dim * 2, 1)
+        self.loss_fn = nn.SmoothL1Loss(beta=1.0) # Huber loss
 
     def forward(self, x):
-        h, _ = self.lstm(x)             # (B, T, H)
-        ctx = self.attn(h)              # (B, H)
-        out = self.fc(ctx)              # (B, 1)
-        return out.squeeze(-1)
+        h, (hn, _) = self.lstm(x)
+        ctx = self.attn(h)
+        last = hn[-1]
+        out = self.fc(torch.cat([ctx, last], dim=1))
+        return torch.tanh(out).squeeze(-1)  # implicit clamp
 
     def training_step(self, batch, _):
         X, y = batch
-        pred = self(X)
-        loss = self.loss_fn(pred, y)
+        loss = self.loss_fn(self(X), y)
         self.log("train_loss", loss)
         return loss
 
     def validation_step(self, batch, _):
         X, y = batch
-        pred = self(X)
-        loss = self.loss_fn(pred, y)
+        loss = self.loss_fn(self(X), y)
         self.log("val_loss", loss, prog_bar=True)
 
     def configure_optimizers(self):
         return torch.optim.Adam(self.parameters(), lr=self.hparams.lr)
 
 
-# ---------------------------------------------------------
-# Prepare XY
-# ---------------------------------------------------------
+# ---------------- Data ---------------- #
 
-def _extract_xy(train_df):
-    if "log_ret" not in train_df.columns:
-        raise ValueError("Expected 'log_ret' in train_df")
+def _extract_xy(df):
+    logret = df["log_ret"]
+    vol = df[VOL_COL].replace(0, np.nan)
 
-    y = train_df["log_ret"].astype(float)
-    X = train_df.drop(columns=["log_ret"]).astype(float)
+    y = (logret * 100 / vol).fillna(0.0)
+    X = df.drop(columns=["log_ret"])
 
-    return X, y, list(X.columns)
+    return X.astype(float), y.astype(float), list(X.columns)
 
 
-# ---------------------------------------------------------
-# Train model
-# ---------------------------------------------------------
+# ---------------- Train ---------------- #
 
 def train_and_get_model(train_df, params):
+    seq_len = params["seq_len"]
+    X, y, cols = _extract_xy(train_df)
 
-    seq_len = params.get("seq_len", 40)
-    batch_size = params.get("batch_size", 32)
-    epochs = params.get("epochs", 30)
-    hidden_dim = params.get("hidden_dim", 32)
-    num_layers = params.get("layers", 1)
-    dropout = params.get("dropout", 0.2)
-    lr = params.get("lr", 1e-3)
+    n = int(len(X) * 0.9)
+    scaler = StandardScaler().fit(X.iloc[:n])
 
-    save_path = params.get("save_path", "models/lstm")
-    os.makedirs(save_path, exist_ok=True)
+    Xs = pd.DataFrame(scaler.transform(X), index=X.index, columns=cols)
 
-    X, y, feature_cols = _extract_xy(train_df)
-
-    n = len(train_df)
-    n_train = int(n * 0.9)
-
-    if n_train <= seq_len + 10:
-        raise ValueError("Not enough data")
-
-    X_tr = X.iloc[:n_train]
-    y_tr = y.iloc[:n_train]
-
-    X_val = X.iloc[n_train - seq_len:]
-    y_val = y.iloc[n_train - seq_len:]
-
-    scaler = StandardScaler()
-    scaler.fit(X_tr)
-
-    X_tr_s = pd.DataFrame(scaler.transform(X_tr), index=X_tr.index, columns=feature_cols)
-    X_val_s = pd.DataFrame(scaler.transform(X_val), index=X_val.index, columns=feature_cols)
-
-    train_ds = SeqDataset(X_tr_s, y_tr, seq_len)
-    val_ds = SeqDataset(X_val_s, y_val, seq_len)
-
-    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True)
-    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False)
+    tr = SeqDataset(Xs.iloc[:n], y.iloc[:n], seq_len)
+    va = SeqDataset(Xs.iloc[n-seq_len:], y.iloc[n-seq_len:], seq_len)
 
     model = LSTMAttentionModel(
-        input_dim=len(feature_cols),
-        hidden_dim=hidden_dim,
-        num_layers=num_layers,
-        dropout=dropout,
-        lr=lr,
+        input_dim=len(cols),
+        hidden_dim=params["hidden_dim"],
+        num_layers=params["layers"],
+        dropout=params["dropout"],
+        lr=params["lr"]
     )
-
-    ckpt = ModelCheckpoint(
-        dirpath=save_path,
-        save_top_k=1,
-        monitor="val_loss",
-        mode="min",
-    )
-    es = EarlyStopping(monitor="val_loss", patience=5, mode="min")
 
     trainer = Trainer(
-        max_epochs=epochs,
+        max_epochs=params["epochs"],
         accelerator="auto",
         logger=False,
-        callbacks=[ckpt, es],
+        callbacks=[
+            EarlyStopping("val_loss", patience=params["early_stopping"]),
+            ModelCheckpoint(params.get("save_path","models/lstm"), monitor="val_loss")
+        ]
     )
-    trainer.fit(model, train_loader, val_loader)
 
-    best = LSTMAttentionModel.load_from_checkpoint(ckpt.best_model_path)
+    trainer.fit(
+        model,
+        DataLoader(tr, batch_size=params["batch_size"], shuffle=True),
+        DataLoader(va, batch_size=params["batch_size"])
+    )
+
+    best = LSTMAttentionModel.load_from_checkpoint(
+        trainer.checkpoint_callback.best_model_path
+    )
 
     return {
         "model": best.eval(),
         "scaler": scaler,
-        "feature_cols": feature_cols,
+        "feature_cols": cols,
         "seq_len": seq_len,
         "close_col": CLOSE_COL,
+        "vol_col": VOL_COL
     }
 
 
-# ---------------------------------------------------------
-# Recursive forecasting
-# ---------------------------------------------------------
+# ---------------- Predict ---------------- #
 
 @torch.no_grad()
-def predict_recursive(model_bundle, full_df, start_price, predict_dates):
+def predict_recursive(bundle, full_df, start_price, dates, bias_correction=0.0):
+    """
+    Runs recursive prediction with optional Static Anchor (Bias Correction).
+    
+    Args:
+        bias_correction (float): The offset to add to the final output. 
+                                 Calculated as (Actual_Today - Model_Belief_Today).
+                                 This lifts the curve to match reality without breaking recursion.
+    """
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    model = model_bundle["model"]
-    scaler = model_bundle["scaler"]
-    feature_cols = model_bundle["feature_cols"]
-    seq_len = model_bundle["seq_len"]
-    close_col = model_bundle["close_col"]
+    model = bundle["model"].to(device)
+    scaler = bundle["scaler"]
+    cols = bundle["feature_cols"]
+    seq_len = bundle["seq_len"]
+    close_col = bundle["close_col"]
+    vol_col = bundle["vol_col"]
 
     df = full_df.sort_index()
 
-    # move model to device
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = model.to(device)
+    # scale full history ONCE (allowed)
+    Xs = pd.DataFrame(
+        scaler.transform(df[cols]),
+        index=df.index,
+        columns=cols
+    )
 
-    # scaled full history
-    X_all = scaler.transform(df[feature_cols])
-    X_all = pd.DataFrame(X_all, index=df.index, columns=feature_cols)
+    # initial window (last known history before prediction)
+    first_date = dates[0]
+    pos = Xs.index.get_loc(first_date) - 1
 
-    # find window start
-    first_pred = predict_dates[0]
-    hist_idx = X_all.index[X_all.index < first_pred]
-    start_date = hist_idx[-1]
-    pos = X_all.index.get_loc(start_date)
-
-    window_idx = X_all.index[pos - seq_len + 1 : pos + 1]
-
-    # ALWAYS PUT WINDOW ON SAME DEVICE
     window = torch.tensor(
-        X_all.loc[window_idx].values,
+        Xs.iloc[pos - seq_len + 1 : pos + 1].values,
         dtype=torch.float32,
         device=device
-    ).unsqueeze(0)
+    ).unsqueeze(0)  # (1, T, F)
 
-    close_idx = feature_cols.index(close_col)
-    curr_price = start_price
-
+    close_idx = cols.index(close_col)
+    price = float(start_price)
     preds = []
 
-    for _ in range(len(predict_dates)):
-        # forward pass MUST be on same device
-        logret = float(model(window).detach().cpu().numpy())
-        curr_price *= np.exp(logret)
-        preds.append(curr_price)
+    model.eval()
 
-        # inverse scale last row (CPU)
+    for d in dates:
+        # predict normalized target
+        z = float(model(window).detach().cpu())
+
+        # exogenous volatility (allowed)
+        vol = float(df.loc[d, vol_col])
+        logret = (z * vol) / 100.0
+
+        # update price (Internal Recursive State)
+        price *= np.exp(logret)
+
+        # ------------------- BIAS CORRECTION -------------------
+        # Apply the Static Anchor offset to the OUTPUT only.
+        # The internal 'price' variable remains untouched to preserve recursive logic.
+        final_output_price = price + bias_correction
+        # -------------------------------------------------------
+
+        preds.append(final_output_price)
+
+        # ---- CAUSAL WINDOW UPDATE ----
+        # take last feature vector from window itself
         last_scaled = window[0, -1].detach().cpu().numpy().reshape(1, -1)
         last_unscaled = scaler.inverse_transform(last_scaled)[0]
-        last_unscaled[close_idx] = curr_price
+
+        # update ONLY price-derived feature
+        # Note: We use the internal 'price' (without bias) to keep the model consistent
+        last_unscaled[close_idx] = price
 
         # rescale
         new_scaled = scaler.transform(last_unscaled.reshape(1, -1))[0]
 
-        # convert to tensor ON DEVICE
         new_row = torch.tensor(
             new_scaled,
             dtype=torch.float32,
             device=device
         ).view(1, 1, -1)
 
-        # roll
-        window = torch.cat([window[:, 1:, :], new_row], dim=1)
+        window = torch.cat([window[:, 1:], new_row], dim=1)
 
-    return pd.Series(preds, index=predict_dates, name="lstm_pred")
+    return pd.Series(preds, index=dates, name="lstm_pred")
