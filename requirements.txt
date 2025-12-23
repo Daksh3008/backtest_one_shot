@@ -19,3 +19,4 @@ torchaudio==2.2.0+cu121
 optuna
 shap
 fastparquet
+psycopg2

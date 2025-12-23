@@ -3,6 +3,7 @@ import numpy as np
 import pandas as pd
 from sklearn.linear_model import LinearRegression
 
+from db.read_daily_prices import load_asset
 ASSETS = {
     "brent": "BZ=F",
     "wti": "CL=F",
@@ -83,7 +84,8 @@ def build_feature_matrix(raw_path="data"):
     frames = {}
 
     for asset, ticker in ASSETS.items():
-        df = fast_load_asset(raw_path, asset, ticker)
+        df = load_asset(asset)
+        df.columns = ["Open", "High", "Low", "Close", "Volume"]
 
         close = df["Close"]
         ret = np.log(close / close.shift(1))
